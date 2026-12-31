@@ -57,34 +57,92 @@
       fragment.append(button);
     });
     gallery.replaceChildren(fragment);
+    gallery.scrollTop = 0;
   };
 
   update();
   document.querySelectorAll('[data-gallery-thumb]').forEach(bindGalleryThumb);
   const variantInputs = [...document.querySelectorAll('[data-variant-image]')];
-  const variantSwitches = [...document.querySelectorAll('[data-variant-switch]')];
-  const selectedVariantLabel = document.querySelector('[data-selected-variant-label]');
-
-  const applyVariant = (input) => {
-    if (!input.checked) return;
-    let gallery = [];
-    try { gallery = JSON.parse(input.dataset.variantGallery || '[]'); }
-    catch { gallery = []; }
-    setGallery(Array.isArray(gallery) && gallery.length ? gallery : [input.dataset.variantImage], input.dataset.variantAlt);
-    variantSwitches.forEach((button) => {
-      button.setAttribute('aria-pressed', button.dataset.variantSwitch === input.value ? 'true' : 'false');
-    });
-    if (selectedVariantLabel) selectedVariantLabel.textContent = input.value;
-  };
-
-  variantInputs.forEach((input) => input.addEventListener('change', () => applyVariant(input)));
-  variantSwitches.forEach((button) => button.addEventListener('click', () => {
-    const input = variantInputs.find((candidate) => candidate.value === button.dataset.variantSwitch);
+  const applyVariant = (input, updateUrl = false) => {
     if (!input) return;
     input.checked = true;
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  }));
+    const details = JSON.parse(input.dataset.details);
+    document.querySelectorAll('[data-detail]').forEach(el => el.textContent = details[el.dataset.detail]);
+    document.querySelectorAll('[data-spec]').forEach(el => el.textContent = details.specs[el.dataset.spec]);
+    document.querySelector('[data-selected-variant-label]').textContent = input.value;
+    setGallery(JSON.parse(input.dataset.variantGallery), input.dataset.variantAlt);
+    if (updateUrl) {
+      const url = new URL(location.href);
+      url.searchParams.set('variant', input.value);
+      history.replaceState(history.state, '', url);
+    }
+  };
+  if (variantInputs.length) {
+    const restore = (event) => {
+      const url = new URL(location.href);
+      let name = url.searchParams.get('variant');
+      try {
+        const key = 'checkout-colour:' + url.searchParams.get('watch');
+        const edited = sessionStorage.getItem(key);
+        sessionStorage.removeItem(key);
+        if (edited && (event.persisted || performance.getEntriesByType('navigation')[0]?.type === 'back_forward')) {
+          name = edited;
+        }
+      } catch { /* Storage is optional. */ }
+      const input = variantInputs.find(item => item.value === name) || variantInputs[0];
+      applyVariant(input, input.value === name && name !== url.searchParams.get('variant'));
+      const rail = input.closest('.colour-options');
+      rail.scrollLeft = input.parentElement.offsetLeft - rail.offsetLeft;
+    };
+    variantInputs.forEach(input => input.addEventListener('change', () => applyVariant(input, true)));
+    window.addEventListener('pageshow', restore);
+    const reminder = document.querySelector('.buy-reminder');
+    const button = document.querySelector('.buy-primary');
+    const updateReminder = () => { reminder.hidden = button.getBoundingClientRect().bottom > 0; };
+    window.addEventListener('scroll', updateReminder, {passive:true});
+    window.addEventListener('resize', updateReminder);
+    window.addEventListener('pageshow', updateReminder);
+  }
 
-  const initialVariant = variantInputs.find((input) => input.checked);
-  if (initialVariant) applyVariant(initialVariant);
+  document.querySelectorAll('.delivery-item select').forEach(select => {
+    const sync = () => {
+      const item = select.closest('.delivery-item');
+      item.querySelector('img').src = select.selectedOptions[0].dataset.image;
+      item.querySelector('[data-summary-colour]').textContent = select.value;
+    };
+    select.addEventListener('change', () => {
+      sync();
+      const product = new URL(location.href).searchParams.get('product');
+      if (product) {
+        try { sessionStorage.setItem('checkout-colour:' + product, select.value); } catch {}
+      }
+    });
+    window.addEventListener('pageshow', sync);
+  });
+  const form = document.querySelector('[data-store-form]');
+  if (form) {
+    const phone = form.elements.phone;
+    const error = document.getElementById('phone-error');
+    const validate = (show = false) => {
+      const number = phone.value.replace(/[\s.()-]/g, '');
+      const valid = /^(?:(?:\+|00)?223)?[0-9]{8}$/.test(number);
+      const message = valid ? '' : 'Vérifiez les 8 chiffres de votre numéro.';
+      phone.setCustomValidity(message);
+      error.textContent = show || valid ? message : error.textContent;
+      phone.setAttribute('aria-invalid', String(!valid && !!error.textContent));
+    };
+    phone.addEventListener('input', () => validate());
+    phone.addEventListener('blur', () => validate(true));
+    phone.addEventListener('invalid', () => validate(true));
+    form.addEventListener('submit', event => {
+      validate(true);
+      if (!phone.validity.valid) { event.preventDefault(); phone.focus(); return; }
+      if (submit.disabled) { event.preventDefault(); return; }
+      submit.disabled = true;
+      submit.textContent = 'Envoi en cours…';
+    });
+    const submit = form.querySelector('button[type=submit]');
+    const label = submit.textContent;
+    window.addEventListener('pageshow', () => { submit.disabled = false; submit.textContent = label; validate(); });
+  }
 })();

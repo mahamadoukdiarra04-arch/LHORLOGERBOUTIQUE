@@ -1,38 +1,78 @@
 <?php
 require __DIR__ . '/../app/bootstrap.php';
-
-$sessionReference = (string) ($_SESSION['latest_order_ref'] ?? '');
-$isFreshOrder = $sessionReference !== '';
-$queryReference = trim((string) ($_GET['ref'] ?? ''));
-
-if ($sessionReference !== '') {
-    $reference = $sessionReference;
-} elseif (preg_match('/^HOR-\d{6}-\d{6}$/', $queryReference)) {
-    // The reference is generated after a successful order commit. Keeping this
-    // confirmation page independent from session and database lookups makes the
-    // final redirect reliable on every device.
-    $reference = $queryReference;
-} else {
-    redirect('/');
+require_once APP_ROOT . '/store_orders.php';
+require_once APP_ROOT . '/catalog.php';
+header('Cache-Control: private, no-store');
+header('Referrer-Policy: no-referrer');
+header('X-Robots-Tag: noindex');
+$reference = (string) ($_GET['ref'] ?? '');
+$receipt = $_SESSION['receipts'][$reference] ?? null;
+if (!$receipt || $receipt['time'] < time() - 86400) redirect('/catalog.php');
+$isFreshOrder = $receipt['fresh'];
+$_SESSION['receipts'][$reference]['fresh'] = false;
+$lines = [];
+$errors = [];
+$message = '';
+try {
+    $pdo = db();
+    $lines = store_receipt_lines($pdo, $reference);
+    if (!$lines) redirect('/catalog.php');
+    $values = ['phone' => $lines[0]['phone'], 'district' => $lines[0]['district']];
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        verify_csrf();
+        $values = ['phone' => trim((string) ($_POST['phone'] ?? '')), 'district' => trim((string) ($_POST['district'] ?? ''))];
+        $errors = array_intersect_key(store_contact_errors($values), $values);
+        if (!$errors) {
+            $phone = store_phone($values['phone']);
+            if ($phone !== $receipt['phone'] || $values['district'] !== $receipt['district']) {
+                store_correct($pdo, $reference, $receipt, $phone, $values['district']);
+                $_SESSION['receipts'][$reference] = array_replace($receipt, [
+                    'phone' => $phone, 'district' => $values['district'], 'fresh' => false, 'edits' => ($receipt['edits'] ?? 0) + 1,
+                ]);
+                flash('contact_saved', 'Vos coordonnées ont été mises à jour.');
+            }
+            redirect('/order-success.php?ref=' . rawurlencode($reference));
+        }
+    }
+} catch (Throwable) {
+    $message = 'Votre commande est enregistrée. Modification indisponible pour le moment. Ne passez pas une nouvelle commande.';
 }
-
-$first = (string) ($_SESSION['latest_first_name'] ?? '');
-unset($_SESSION['latest_order_ref'], $_SESSION['latest_first_name']);
-
+$leadValue = array_sum(array_map(fn($row) => $row['quantity'] * $row['unit_price_fcfa'], $lines));
 $pageTitle = 'Merci pour votre commande · L’Horloger';
 require APP_ROOT . '/templates/store-header.php';
 ?>
-<main class="container checkout-page">
-  <section class="success">
-    <p class="eyebrow">Commande enregistrée</p>
-    <h1><?= $first !== '' ? 'Merci, ' . e($first) . '.' : 'Merci pour votre commande.' ?></h1>
-    <p><strong>Référence <?= e($reference) ?></strong></p>
-    <p>L’équipe L’Horloger vous contactera pour confirmer le quartier et le créneau de livraison.</p>
-    <p><a class="button" href="<?= e(url('/catalog.php')) ?>">Retour aux montres</a></p>
-  </section>
+<main class="container delivery-page receipt">
+  <h1>Commande reçue</h1>
+  <p class="receipt-ref"><?= e($reference) ?><?php if ($lines): ?> · <?= $lines[0]['status'] === 'À confirmer' ? 'En attente d’appel' : e($lines[0]['status']) ?><?php endif; ?></p>
+  <?php if ($message): ?><p class="flash flash-error" role="alert"><?= e($message) ?></p><?php endif; ?>
+  <?php if ($saved = flash('contact_saved')): ?><p class="flash flash-success" role="status"><?= e($saved) ?></p><?php endif; ?>
+  <?php if ($lines): $customer = $lines[0]; $catalog = catalog(); ?>
+    <p>Merci, <?= e($customer['customer_first_name']) ?>.
+    <?php if ($customer['status'] === 'À confirmer'): ?>Nous vous appellerons au <strong>+223 •• •• <?= e(chunk_split(substr($customer['phone'], -4), 2, ' ')) ?></strong>pour convenir de la livraison à <strong><?= e($customer['district']) ?></strong>.<?php endif; ?></p>
+    <section class="delivery-summary" aria-label="Votre commande">
+    <?php foreach ($lines as $row): ?>
+      <div class="delivery-item"><img src="<?= e(url('/' . catalog_variant_image($catalog, $row['slug'], $row['variant']))) ?>" alt="">
+        <div><strong><?= e($row['product_name']) ?></strong><span><?= e($row['variant']) ?> × <?= (int) $row['quantity'] ?></span></div>
+      </div>
+    <?php endforeach; ?>
+      <p>Livraison offerte à Bamako</p>
+      <div class="delivery-total"><?= in_array($customer['status'], ['Annulée', 'Livrée'], true) ? 'Total' : 'À payer à la réception' ?> <strong><?= money($leadValue) ?></strong></div>
+    </section>
+    <?php if (store_can_correct($lines, $receipt)): ?>
+      <details class="receipt-edit" <?= $errors || $message ? 'open' : '' ?>>
+        <summary class="button">Vérifier mes coordonnées</summary>
+        <form method="post" class="checkout-form" data-store-form>
+          <?= csrf_field() ?>
+          <?php require APP_ROOT . '/templates/delivery-contact.php'; ?>
+          <button class="button" type="submit">Enregistrer la correction</button>
+        </form>
+      </details>
+    <?php endif; ?>
+  <?php endif; ?>
+  <a class="text-link" href="<?= e(url('/catalog.php')) ?>">Retour aux montres</a>
 </main>
-<script>LHorlogerCart.write([]);</script>
-<?php if ($isFreshOrder): $leadValue = 0; try { $sum = db()->prepare('SELECT COALESCE(SUM(quantity * unit_price_fcfa), 0) FROM orders WHERE order_ref = ?'); $sum->execute([$reference]); $leadValue = (int) $sum->fetchColumn(); } catch (Throwable) {} ?>
+<?php if ($isFreshOrder && $lines): ?>
+<?php if (!empty($receipt['basket'])): ?><script>document.addEventListener('DOMContentLoaded',()=>LHorlogerCart.write([]));</script><?php endif; ?>
 <script>if(typeof fbq==='function')fbq('track','Lead',{currency:'XOF',value:<?= $leadValue ?>,content_type:'product'},{eventID:<?= json_encode(meta_capi_event_id($reference, 'lead')) ?>});</script>
 <?php endif; ?>
 <?php require APP_ROOT . '/templates/store-footer.php'; ?>

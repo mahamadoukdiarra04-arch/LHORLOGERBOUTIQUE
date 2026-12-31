@@ -1,40 +1,39 @@
 <?php
 require __DIR__ . '/../app/bootstrap.php';
 require_once APP_ROOT . '/catalog.php';
+require_once APP_ROOT . '/store_orders.php';
 
-function checkout_lines(): array {
-    $raw = (string) ($_POST['cart'] ?? '');
-    if ($raw !== '') {
-        $decoded = json_decode($raw, true);
-        if (is_array($decoded)) return $decoded;
-    }
-    $slug = (string) ($_GET['product'] ?? '');
-    $variant = (string) ($_GET['variant'] ?? '');
-    return $slug ? [['slug' => $slug, 'variant' => $variant, 'quantity' => (int) ($_GET['quantity'] ?? 1)]] : [];
-}
-
-$lines = checkout_lines();
-$catalog = catalog();
-$validated = [];
-foreach ($lines as $line) {
-    $slug = (string) ($line['slug'] ?? ''); $product = $catalog[$slug] ?? null;
-    $quantity = min(10, max(1, (int) ($line['quantity'] ?? 1)));
-    $variant = (string) ($line['variant'] ?? '');
-    if (!$product || !isset($product['variants'][$variant])) continue;
-    $validated[] = ['slug' => $slug, 'product' => $product, 'variant' => $variant, 'quantity' => $quantity];
-}
-if (!$validated) redirect('/catalog.php');
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+$post = $_SERVER['REQUEST_METHOD'] === 'POST';
+if ($post) {
+    csrf_token();
     verify_csrf();
-    $first = trim((string) ($_POST['first_name'] ?? ''));
-    $last = trim((string) ($_POST['last_name'] ?? ''));
-    $phone = trim((string) ($_POST['phone'] ?? ''));
-    $district = trim((string) ($_POST['district'] ?? ''));
-    if (mb_strlen($first) < 2 || mb_strlen($last) < 2 || mb_strlen($phone) < 7 || mb_strlen($district) < 2) {
-        flash('error', 'Renseignez correctement votre nom, téléphone et quartier.');
+}
+$catalog = catalog();
+if ($post) {
+    $lines = json_decode((string) ($_POST['cart'] ?? ''), true);
+    if (isset($_POST['colour']) && is_array($lines) && array_is_list($lines)) {
+        foreach ($lines as $i => $line) {
+            if (!is_array($line)) redirect('/catalog.php');
+            $lines[$i]['variant'] = $_POST['colour'][$i] ?? $line['variant'] ?? '';
+        }
+    }
+} else {
+    $lines = json_decode((string) ($_GET['basket'] ?? ''), true) ?? [['slug' => $_GET['product'] ?? '', 'variant' => $_GET['variant'] ?? '', 'quantity' => $_GET['quantity'] ?? 1]];
+}
+$validated = store_lines(is_array($lines) && array_is_list($lines) ? $lines : [], $catalog);
+if (!$validated) redirect('/catalog.php');
+$total = array_sum(array_map(fn($line) => $line['product']['price'] * $line['quantity'], $validated));
+$cart = array_map(fn($line) => array_diff_key($line, ['product' => true]), $validated);
+$values = [];
+foreach (['first_name', 'last_name', 'phone', 'district'] as $key) $values[$key] = trim((string) ($_POST[$key] ?? ''));
+$errors = $post ? store_contact_errors($values) : [];
+$message = '';
+if ($post && !$errors) {
+    ['first_name' => $first, 'last_name' => $last, 'district' => $district] = $values;
+    $phone = store_phone($values['phone']);
+    if ((int) ($_POST['total'] ?? 0) !== $total) {
+        $message = 'Le prix a changé. Vérifiez le nouveau total avant de commander.';
     } else {
-        $ref = 'HOR-' . date('ymd') . '-' . random_int(100000, 999999);
         try {
             $attribution = meta_capi_order_attribution($_POST);
             $pdo = db(); ensure_meta_capi_schema($pdo);
@@ -42,29 +41,95 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pushReady = false;
             try { require_once APP_ROOT . '/push.php'; push_schema($pdo); $pushReady = true; }
             catch (Throwable) { error_log('LHorloger: préparation push indisponible.'); }
-            $pdo->beginTransaction();
-            $find = $pdo->prepare('SELECT id FROM products WHERE slug = ?');
-            $insert = $pdo->prepare('INSERT INTO orders (order_ref, customer_first_name, customer_last_name, phone, district, product_id, product_name, variant, quantity, unit_price_fcfa, meta_fbc, meta_fbp, meta_client_ip, meta_client_user_agent, meta_landing_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
-            foreach ($validated as $line) {
-                $find->execute([$line['slug']]); $id = $find->fetchColumn();
-                if (!$id) throw new RuntimeException('Produit indisponible.');
-                $p = $line['product'];
-                $insert->execute([$ref, $first, $last, $phone, $district, $id, $p['name'], $line['variant'], $line['quantity'], $p['price'], $attribution['fbc'], $attribution['fbp'], $attribution['ip'], $attribution['user_agent'], $attribution['landing_url']]);
+            $lock = store_phone_lock($pdo, $phone);
+            try {
+                $pdo->beginTransaction();
+                if (store_duplicate($pdo, $phone, $validated)) {
+                    $pdo->rollBack();
+                    $message = 'Vous avez déjà passé cette commande dans les dernières 24 h. Nous la traitons déjà. Pas besoin de la renvoyer.';
+                } else {
+                    $exists = $pdo->prepare('SELECT 1 FROM orders WHERE order_ref = ? LIMIT 1');
+                    do {
+                        $ref = 'HOR-' . date('ymd') . '-' . random_int(100000, 999999);
+                        $exists->execute([$ref]);
+                    } while ($exists->fetchColumn());
+                    $find = $pdo->prepare('SELECT id FROM products WHERE slug = ?');
+                    $insert = $pdo->prepare('INSERT INTO orders (order_ref, customer_first_name, customer_last_name, phone, district, product_id, product_name, variant, quantity, unit_price_fcfa, meta_fbc, meta_fbp, meta_client_ip, meta_client_user_agent, meta_landing_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+                    foreach ($validated as $line) {
+                        $find->execute([$line['slug']]); $id = $find->fetchColumn();
+                        if (!$id) throw new RuntimeException('Produit indisponible.');
+                        $p = $line['product'];
+                        $insert->execute([$ref, $first, $last, $phone, $district, $id, $p['name'], $line['variant'], $line['quantity'], $p['price'], $attribution['fbc'], $attribution['fbp'], $attribution['ip'], $attribution['user_agent'], $attribution['landing_url']]);
+                    }
+                    // Queue with the order transaction: one event per order, not per item.
+                    try { if ($pushReady) push_queue_order($pdo, $ref); }
+                    catch (Throwable $pushException) { error_log('LHorloger: mise en file push indisponible.'); }
+                    $pdo->commit();
+                }
+            } finally {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                store_unlock($pdo, $lock);
             }
-            // Queue with the order transaction: one event per order, not per item.
-            try { if ($pushReady) push_queue_order($pdo, $ref); }
-            catch (Throwable $pushException) { error_log('LHorloger: mise en file push indisponible.'); }
-            $pdo->commit();
-            try { meta_capi_queue_order_event($pdo, $ref, 'lead'); } catch (Throwable $metaException) { error_log('L’Horloger: signal Meta Lead différé.'); }
-            $_SESSION['latest_order_ref'] = $ref; $_SESSION['latest_first_name'] = $first;
-            redirect('/order-success.php?ref=' . rawurlencode($ref));
+            if ($message === '') {
+                try { meta_capi_queue_order_event($pdo, $ref, 'lead'); } catch (Throwable) { error_log('L’Horloger: signal Meta Lead différé.'); }
+                $_SESSION['receipts'] = array_slice($_SESSION['receipts'] ?? [], -4, null, true);
+                $_SESSION['receipts'][$ref] = ['time' => time(), 'phone' => $phone, 'district' => $district, 'fresh' => true, 'basket' => isset($_GET['basket'])];
+                redirect('/order-success.php?ref=' . rawurlencode($ref));
+            }
         } catch (Throwable $exception) {
-            if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
-            flash('error', 'La commande ne peut pas être enregistrée pour le moment. Réessayez dans quelques instants.');
+            $message = 'Envoi interrompu. Réessayez : nous vérifierons si votre commande est déjà enregistrée.';
+            error_log('LHorloger: checkout ' . get_class($exception) . ' ' . $exception->getCode());
         }
     }
 }
-$total = array_sum(array_map(fn($line) => $line['product']['price'] * $line['quantity'], $validated));
-$pageTitle = 'Finaliser votre commande · L’Horloger'; require APP_ROOT . '/templates/store-header.php';
+$pageTitle = 'Votre livraison · L’Horloger';
+require APP_ROOT . '/templates/store-header.php';
 ?>
-<main class="container checkout-page"><p class="eyebrow">Finaliser votre commande</p><h1>Vos informations de livraison.</h1><div class="checkout-layout"><section><p class="product-description">Nous vous contacterons pour confirmer votre quartier et votre créneau de livraison.</p><?php if ($message = flash('error')): ?><p class="flash flash-error"><?= e($message) ?></p><?php endif; ?><form class="checkout-form" method="post"><?= csrf_field() ?><input type="hidden" name="cart" id="checkout-cart"><input type="hidden" name="meta_fbp" id="checkout-meta-fbp"><input type="hidden" name="meta_fbc" id="checkout-meta-fbc"><div class="form-row"><label>Prénom<input name="first_name" autocomplete="given-name" required></label><label>Nom<input name="last_name" autocomplete="family-name" required></label></div><div class="form-row"><label>Téléphone<input name="phone" inputmode="tel" autocomplete="tel" placeholder="+223 XX XX XX XX" required></label><label>Quartier<input name="district" autocomplete="address-level3" required></label></div><button class="button" type="submit">Confirmer ma commande</button></form></section><aside class="checkout-summary"><h2>Votre commande</h2><?php foreach ($validated as $line): ?><div class="checkout-summary__line"><span><?= e($line['product']['name']) ?> · <?= e($line['variant']) ?> × <?= $line['quantity'] ?></span><strong><?= money($line['product']['price'] * $line['quantity']) ?></strong></div><?php endforeach; ?><div class="checkout-summary__line"><span>Livraison</span><strong>Offerte</strong></div><div class="checkout-summary__total"><span>Total à la réception</span><strong><?= money($total) ?></strong></div></aside></div></main><script>const query=new URLSearchParams(location.search);const direct=query.get('product');if(direct){document.getElementById('checkout-cart').value=JSON.stringify([{slug:direct,variant:query.get('variant'),quantity:Number(query.get('quantity')||1)}])}else document.getElementById('checkout-cart').value=JSON.stringify(LHorlogerCart.read());const readCookie=name=>document.cookie.split('; ').find(row=>row.startsWith(name+'='))?.split('=').slice(1).join('=')||'';document.getElementById('checkout-meta-fbp').value=readCookie('_fbp');document.getElementById('checkout-meta-fbc').value=readCookie('_fbc');if(typeof fbq==='function')fbq('track','InitiateCheckout',{currency:'XOF',value:<?= (int) $total ?>,content_type:'product',content_ids:<?= json_encode(array_map(static fn(array $line): string => (string) $line['product']['sku'], $validated), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>});</script><?php require APP_ROOT . '/templates/store-footer.php'; ?>
+<main class="container delivery-page">
+  <h1>Votre livraison</h1>
+  <?php if ($message): ?><p class="flash flash-error" role="alert" tabindex="-1" autofocus><?= e($message) ?></p><?php endif; ?>
+  <form class="delivery-checkout" method="post" data-store-form>
+    <?= csrf_field() ?>
+    <input type="hidden" name="cart" value="<?= e(json_encode($cart)) ?>">
+    <input type="hidden" name="total" value="<?= $total ?>">
+    <input type="hidden" name="meta_fbp" id="checkout-meta-fbp"><input type="hidden" name="meta_fbc" id="checkout-meta-fbc">
+    <section class="delivery-summary" aria-label="Votre commande">
+      <?php foreach ($validated as $i => $line): $item = $line['product']; ?>
+        <div class="delivery-item">
+          <img src="<?= e(url('/' . $item['variants'][$line['variant']])) ?>" alt="">
+          <div><strong><?= e($item['name']) ?></strong>
+            <span><span data-summary-colour><?= e($line['variant']) ?></span> × <?= $line['quantity'] ?> · Coffret inclus</span>
+          </div>
+          <?php if (count($item['variants']) > 1): ?>
+          <details><summary>Modifier</summary>
+            <label>Couleur
+              <select name="colour[<?= $i ?>]">
+              <?php foreach ($item['variants'] as $name => $image): ?>
+                <option data-image="<?= e(url('/' . $image)) ?>" <?= $name === $line['variant'] ? 'selected' : '' ?>><?= e($name) ?></option>
+              <?php endforeach; ?>
+              </select>
+            </label>
+          </details>
+          <?php endif; ?>
+        </div>
+      <?php endforeach; ?>
+      <p>Livraison offerte à Bamako</p>
+      <div class="delivery-total">À payer à la réception <strong><?= money($total) ?></strong></div>
+    </section>
+    <div class="checkout-form">
+      <div class="form-row">
+      <?php foreach (['first_name' => 'Prénom', 'last_name' => 'Nom'] as $field => $label): ?>
+        <label><?= $label ?><input name="<?= $field ?>" value="<?= e($values[$field]) ?>" minlength="2" maxlength="100" autocomplete="<?= $field === 'first_name' ? 'given-name' : 'family-name' ?>" required <?= array_key_first($errors) === $field ? 'autofocus' : '' ?>>
+        <?php if (isset($errors[$field])): ?><small role="alert"><?= e($errors[$field]) ?></small><?php endif; ?></label>
+      <?php endforeach; ?>
+      </div>
+      <?php require APP_ROOT . '/templates/delivery-contact.php'; ?>
+      <p>Nous vous appellerons pour fixer le créneau de livraison.</p>
+      <button class="button" type="submit">Commander · <?= money($total) ?></button>
+    </div>
+  </form>
+</main>
+<script>
+const readCookie=name=>document.cookie.split('; ').find(row=>row.startsWith(name+'='))?.split('=').slice(1).join('=')||'';document.getElementById('checkout-meta-fbp').value=readCookie('_fbp');document.getElementById('checkout-meta-fbc').value=readCookie('_fbc');if(typeof fbq==='function')fbq('track','InitiateCheckout',{currency:'XOF',value:<?= (int) $total ?>,content_type:'product',content_ids:<?= json_encode(array_map(static fn(array $line): string => (string) $line['product']['sku'], $validated), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>});
+</script>
+<?php require APP_ROOT . '/templates/store-footer.php'; ?>

@@ -184,3 +184,16 @@ function push_queue_order_recovery(PDO $pdo, string $reference): void {
         AND s.created_at <= (SELECT MIN(created_at) FROM orders WHERE order_ref = ?)")
         ->execute(['order-' . $reference, $payload, $reference]);
 }
+
+function push_queue_contact_update(PDO $pdo, string $reference): void {
+    $key = 'contact-' . $reference . '-' . bin2hex(random_bytes(6));
+    $payload = json_encode([
+        'title' => 'Coordonnées corrigées',
+        'body' => 'Le client a corrigé sa commande. Vérifiez ses coordonnées avant l’appel.',
+        'tag' => 'contact-' . $reference, 'url' => '/closer/?new_q=' . rawurlencode($reference),
+    ], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+    $pdo->prepare("INSERT INTO web_push_jobs (subscription_id, event_key, payload, available_at)
+        SELECT s.id, ?, ?, NOW() FROM web_push_subscriptions s JOIN admin_users u ON u.id = s.user_id
+        WHERE s.active = 1 AND u.is_active = 1 AND u.role = 'closer'")->execute([$key, $payload]);
+    push_schedule_dispatch();
+}

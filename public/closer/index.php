@@ -282,7 +282,7 @@ $newPages = max(1, intdiv($newOrdersTotal + $newPerPage - 1, $newPerPage));
 $newPage = min($newPage, $newPages);
 $newOffset = ($newPage - 1) * $newPerPage;
 $newOrdersStatement = $pdo->prepare(
-    "SELECT o.*, p.slug, t.closer_identity AS assigned_to
+    "SELECT o.*, p.slug, EXISTS(SELECT 1 FROM admin_events ae WHERE ae.order_id = o.id AND ae.event_type = 'contact_updated') AS contact_updated, t.closer_identity AS assigned_to
      FROM orders o
      JOIN products p ON p.id = o.product_id
      LEFT JOIN order_closer_tracking t ON t.order_id = o.id
@@ -293,7 +293,7 @@ $newOrdersStatement = $pdo->prepare(
 $newOrdersStatement->execute($newParams);
 $newOrders = $newOrdersStatement->fetchAll();
 $myOrdersStatement = $pdo->prepare(
-    "SELECT o.*, p.slug, t.follow_up_status, t.follow_up_at, t.note, t.whatsapp_prepared_at, t.whatsapp_sent_at, t.updated_at AS tracking_updated_at
+    "SELECT o.*, p.slug, EXISTS(SELECT 1 FROM admin_events ae WHERE ae.order_id = o.id AND ae.event_type = 'contact_updated') AS contact_updated, t.follow_up_status, t.follow_up_at, t.note, t.whatsapp_prepared_at, t.whatsapp_sent_at, t.updated_at AS tracking_updated_at
      FROM order_closer_tracking t
      JOIN orders o ON o.id = t.order_id
      JOIN products p ON p.id = o.product_id
@@ -409,7 +409,7 @@ require APP_ROOT . '/templates/closer-header.php';
         <article class="closer-order">
           <img class="closer-order__image" src="<?= e(url('/' . closer_image($order, $catalog))) ?>" alt="<?= e($order['product_name'] . ' · ' . $order['variant']) ?>">
           <div class="closer-order__content">
-            <div class="closer-order__top"><div><h3><?= e($order['customer_first_name'] . ' ' . $order['customer_last_name']) ?></h3><p><?= e($order['order_ref']) ?> · <?= e($order['product_name']) ?></p><time class="closer-order-time" datetime="<?= e((string) $order['created_at']) ?>">Commandée le <?= e(closer_order_time((string) $order['created_at'])) ?></time></div><span class="closer-pill <?= $confirmed ? 'is-confirmed' : ($isFollowUp ? 'is-followup' : '') ?>"><?= e($order['follow_up_status']) ?></span></div>
+            <div class="closer-order__top"><div><?php if (!empty($order['contact_updated'])): ?><strong class="closer-pill">Coordonnées corrigées par le client</strong><?php endif; ?><h3><?= e($order['customer_first_name'] . ' ' . $order['customer_last_name']) ?></h3><p><?= e($order['order_ref']) ?> · <?= e($order['product_name']) ?></p><time class="closer-order-time" datetime="<?= e((string) $order['created_at']) ?>">Commandée le <?= e(closer_order_time((string) $order['created_at'])) ?></time></div><span class="closer-pill <?= $confirmed ? 'is-confirmed' : ($isFollowUp ? 'is-followup' : '') ?>"><?= e($order['follow_up_status']) ?></span></div>
             <div class="closer-order__facts"><span><b><?= e($order['variant']) ?></b> · Qté <?= (int) $order['quantity'] ?></span><span><a href="tel:<?= e($order['phone']) ?>"><b><?= e($order['phone']) ?></b></a></span><span><?= e($order['district']) ?></span><span><b><?= money((int) $order['quantity'] * (int) $order['unit_price_fcfa']) ?></b></span></div>
             <?php if ($canEdit): $currentVariants = $orderEditCatalog[(int) $order['product_id']]['variants'] ?? []; ?>
               <button class="closer-edit-toggle" type="button" aria-expanded="false" aria-controls="closer-edit-<?= (int) $order['id'] ?>" data-closer-edit-toggle>Modifier la commande</button>
@@ -485,7 +485,7 @@ require APP_ROOT . '/templates/closer-header.php';
     <p class="closer-queue-summary"><?= $newOrdersTotal === 0 ? 'Aucune commande ne correspond.' : 'Commandes ' . (($newOffset + 1)) . ' à ' . min($newOffset + $newPerPage, $newOrdersTotal) . ' sur ' . $newOrdersTotal ?></p>
     <div class="closer-orders closer-queue">
       <?php foreach ($newOrders as $order): ?>
-        <article class="closer-order closer-order--queue"><img class="closer-order__image" src="<?= e(url('/' . closer_image($order, $catalog))) ?>" alt="<?= e($order['product_name'] . ' · ' . $order['variant']) ?>"><div class="closer-order__content"><div class="closer-order__top"><div><h3><?= e($order['customer_first_name'] . ' ' . $order['customer_last_name']) ?></h3><p><?= e($order['product_name']) ?> · <?= e($order['variant']) ?></p></div><span class="closer-age"><time datetime="<?= e((string) $order['created_at']) ?>"><?= e(closer_order_time((string) $order['created_at'])) ?></time><small><?= e(closer_relative_time((string) $order['created_at'])) ?></small></span></div><div class="closer-order__facts"><span><a href="tel:<?= e($order['phone']) ?>"><b><?= e($order['phone']) ?></b></a></span><span><?= e($order['district']) ?></span><span>Qté <?= (int) $order['quantity'] ?></span></div><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="claim"><input type="hidden" name="order_id" value="<?= (int) $order['id'] ?>"><button class="closer-button" type="submit">Prendre en charge</button></form></div></article>
+        <article class="closer-order closer-order--queue"><img class="closer-order__image" src="<?= e(url('/' . closer_image($order, $catalog))) ?>" alt="<?= e($order['product_name'] . ' · ' . $order['variant']) ?>"><div class="closer-order__content"><div class="closer-order__top"><div><?php if (!empty($order['contact_updated'])): ?><strong class="closer-pill">Coordonnées corrigées par le client</strong><?php endif; ?><h3><?= e($order['customer_first_name'] . ' ' . $order['customer_last_name']) ?></h3><p><?= e($order['product_name']) ?> · <?= e($order['variant']) ?></p></div><span class="closer-age"><time datetime="<?= e((string) $order['created_at']) ?>"><?= e(closer_order_time((string) $order['created_at'])) ?></time><small><?= e(closer_relative_time((string) $order['created_at'])) ?></small></span></div><div class="closer-order__facts"><span><a href="tel:<?= e($order['phone']) ?>"><b><?= e($order['phone']) ?></b></a></span><span><?= e($order['district']) ?></span><span>Qté <?= (int) $order['quantity'] ?></span></div><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="claim"><input type="hidden" name="order_id" value="<?= (int) $order['id'] ?>"><button class="closer-button" type="submit">Prendre en charge</button></form></div></article>
       <?php endforeach; ?>
       <?php if (!$newOrders): ?><p class="closer-empty">Aucune nouvelle commande à appeler pour le moment.</p><?php endif; ?>
     </div>
