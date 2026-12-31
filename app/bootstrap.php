@@ -478,5 +478,7 @@ function sync_all_closer_tracking(PDO $pdo): void {
 // Accounting services are inert until a protected manager route invokes them.
 // Loading the definitions here keeps all future admin entry points on the same
 // server-side rules without initializing accounts or financial data.
-require_once APP_ROOT . '/accounting.php';
+if (!defined('STORE_PRODUCT_PAGE')) {
+    require_once APP_ROOT . '/accounting.php';
+}
 require_once APP_ROOT . '/meta_capi.php';

@@ -6,14 +6,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Montres sélectionnées à Bamako.">
   <title><?= e($pageTitle) ?></title>
+  <?php if (isset($priorityImage)): ?>
+  <link rel="preload" as="image" fetchpriority="high" href="<?= e($priorityImage) ?>">
+  <?php endif; ?>
   <link rel="icon" href="<?= e(url('/favicon.ico')) ?>" sizes="any">
   <link rel="icon" type="image/png" sizes="48x48" href="<?= e(url('/favicon-48.png')) ?>">
   <link rel="icon" type="image/png" sizes="192x192" href="<?= e(url('/favicon-192.png')) ?>">
   <link rel="apple-touch-icon" sizes="180x180" href="<?= e(url('/apple-touch-icon.png')) ?>">
   <meta name="theme-color" content="#11100f">
+  <?php if (defined('STORE_PRODUCT_PAGE')): ?>
+  <?php // Small, self-contained CSS: avoid three render-blocking requests on cold ad visits. ?>
+  <style>
+    <?php foreach (['app', 'brand', 'store-responsive'] as $sheet) {
+        readfile(APP_ROOT . '/../public/assets/css/' . $sheet . '.css');
+        echo "\n";
+    } ?>
+  </style>
+  <?php else: ?>
   <link rel="stylesheet" href="<?= e(url('/assets/css/app.css')) ?>?v=20261104-carre-heritage">
   <link rel="stylesheet" href="<?= e(url('/assets/css/brand.css')) ?>">
   <link rel="stylesheet" href="<?= e(url('/assets/css/store-responsive.css')) ?>?v=checkout-v3">
+  <?php endif; ?>
   <?php if (PHP_SAPI !== 'cli-server'): ?>
   <!-- Meta Pixel Code -->
   <script>

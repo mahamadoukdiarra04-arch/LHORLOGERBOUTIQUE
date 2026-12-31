@@ -33,7 +33,7 @@
     setGalleryMain(button.dataset.galleryThumb, button.dataset.galleryAlt);
   });
 
-  const setGallery = (sources, alt = '') => {
+  const setGallery = (sources, previews, alt = '') => {
     const gallery = document.querySelector('[data-gallery-thumbs]');
     const uniqueSources = [...new Set(sources.filter((source) => typeof source === 'string' && source))];
     if (!uniqueSources.length) return;
@@ -49,9 +49,11 @@
       button.dataset.galleryThumb = source;
       button.dataset.galleryAlt = `${alt}, vue ${index + 1}`;
       button.setAttribute('aria-label', `Afficher la vue ${index + 1}`);
-      image.src = source;
       image.alt = '';
       image.loading = 'lazy';
+      image.decoding = 'async';
+      image.fetchPriority = 'low';
+      image.src = previews[index] || source;
       button.append(image);
       bindGalleryThumb(button);
       fragment.append(button);
@@ -63,14 +65,18 @@
   update();
   document.querySelectorAll('[data-gallery-thumb]').forEach(bindGalleryThumb);
   const variantInputs = [...document.querySelectorAll('[data-variant-image]')];
+  // The initial gallery is already rendered by PHP, even for a direct colour link.
+  let displayedVariant = variantInputs.find(input => input.defaultChecked);
   const applyVariant = (input, updateUrl = false) => {
     if (!input) return;
     input.checked = true;
+    if (input === displayedVariant && !updateUrl) return;
+    displayedVariant = input;
     const details = JSON.parse(input.dataset.details);
     document.querySelectorAll('[data-detail]').forEach(el => el.textContent = details[el.dataset.detail]);
     document.querySelectorAll('[data-spec]').forEach(el => el.textContent = details.specs[el.dataset.spec]);
     document.querySelector('[data-selected-variant-label]').textContent = input.value;
-    setGallery(JSON.parse(input.dataset.variantGallery), input.dataset.variantAlt);
+    setGallery(JSON.parse(input.dataset.variantGallery), JSON.parse(input.dataset.variantPreviews || '[]'), input.dataset.variantAlt);
     if (updateUrl) {
       const url = new URL(location.href);
       url.searchParams.set('variant', input.value);

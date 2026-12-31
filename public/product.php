@@ -1,4 +1,5 @@
 <?php
+const STORE_PRODUCT_PAGE = true;
 require __DIR__ . '/../app/bootstrap.php';
 require_once APP_ROOT . '/catalog.php';
 $slug = (string) ($_GET['watch'] ?? '');
@@ -7,7 +8,13 @@ if (!$product) { http_response_code(404); exit('Montre introuvable.'); }
 $selected = (string) ($_GET['variant'] ?? '');
 if (!isset($product['variants'][$selected])) $selected = array_key_first($product['variants']);
 $details = catalog_details($slug, $product, $selected);
+// Previews are built offline. New catalogue entries still work before the next build.
+function preview_url(string $path): string {
+    $preview = '/assets/previews/' . ltrim($path, '/') . '.webp';
+    return is_file(__DIR__ . $preview) ? url($preview) : url($path);
+}
 $variantGalleryUrls = [];
+$variantPreviews = [];
 foreach ((array) ($product['variants'] ?? []) as $variantName => $variantImage) {
     $variantGallery = array_values(array_filter(
         (array) (($product['variant_galleries'] ?? [])[$variantName] ?? [$variantImage]),
@@ -16,12 +23,15 @@ foreach ((array) ($product['variants'] ?? []) as $variantName => $variantImage) 
     if ($variantGallery === []) {
         $variantGallery = [(string) $variantImage];
     }
+    $variantGallery = array_values(array_unique($variantGallery));
+    $variantPreviews[$variantName] = array_map('preview_url', $variantGallery);
     $variantGalleryUrls[$variantName] = array_map(
         static fn (string $image): string => url('/' . ltrim($image, '/')),
         $variantGallery
     );
 }
 $gallery = $variantGalleryUrls[$selected];
+$priorityImage = $gallery[0];
 $pageTitle = $product['name'] . ' · L’Horloger';
 require APP_ROOT . '/templates/store-header.php';
 ?>
@@ -34,7 +44,7 @@ require APP_ROOT . '/templates/store-header.php';
       <div class="gallery-thumbs" data-gallery-thumbs>
         <?php foreach ($gallery as $index => $image): ?>
           <button type="button" data-gallery-thumb="<?= e($image) ?>" data-gallery-alt="<?= e($product['name']) ?>, vue <?= $index + 1 ?>" aria-label="Afficher la vue <?= $index + 1 ?> de <?= e($product['name']) ?>">
-            <img src="<?= e($image) ?>" alt="" loading="lazy">
+            <img src="<?= e($variantPreviews[$selected][$index]) ?>" alt="" loading="lazy" fetchpriority="low" decoding="async">
           </button>
         <?php endforeach; ?>
       </div>
@@ -50,8 +60,8 @@ require APP_ROOT . '/templates/store-header.php';
           <div class="colour-options">
           <?php foreach ($product['variants'] as $name => $image): ?>
             <label class="colour-option">
-              <input type="radio" name="variant" value="<?= e($name) ?>" data-variant-image="<?= e(url('/' . $image)) ?>" data-variant-gallery="<?= e(json_encode($variantGalleryUrls[$name])) ?>" data-details="<?= e(json_encode(catalog_details($slug, $product, $name))) ?>" data-variant-alt="<?= e($product['name'] . ' · ' . $name) ?>" <?= $name === $selected ? 'checked' : '' ?>>
-              <img src="<?= e(url('/' . $image)) ?>" alt="">
+              <input type="radio" name="variant" value="<?= e($name) ?>" data-variant-image="<?= e(url('/' . $image)) ?>" data-variant-gallery="<?= e(json_encode($variantGalleryUrls[$name])) ?>" data-variant-previews="<?= e(json_encode($variantPreviews[$name])) ?>" data-details="<?= e(json_encode(catalog_details($slug, $product, $name))) ?>" data-variant-alt="<?= e($product['name'] . ' · ' . $name) ?>" <?= $name === $selected ? 'checked' : '' ?>>
+              <img src="<?= e(preview_url($image)) ?>" alt="" decoding="async" fetchpriority="low">
               <span><?= e($name) ?></span>
             </label>
           <?php endforeach; ?>
