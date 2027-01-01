@@ -54,12 +54,12 @@ if ($post && !$errors) {
                         $exists->execute([$ref]);
                     } while ($exists->fetchColumn());
                     $find = $pdo->prepare('SELECT id FROM products WHERE slug = ?');
-                    $insert = $pdo->prepare('INSERT INTO orders (order_ref, customer_first_name, customer_last_name, phone, district, product_id, product_name, variant, quantity, unit_price_fcfa, meta_fbc, meta_fbp, meta_client_ip, meta_client_user_agent, meta_landing_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+                    $insert = $pdo->prepare('INSERT INTO orders (order_ref, customer_first_name, customer_last_name, phone, district, product_id, product_name, variant, quantity, unit_price_fcfa, meta_fbc, meta_fbp, meta_client_ip, meta_client_user_agent, meta_landing_url, meta_origin, meta_touches) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
                     foreach ($validated as $line) {
                         $find->execute([$line['slug']]); $id = $find->fetchColumn();
                         if (!$id) throw new RuntimeException('Produit indisponible.');
                         $p = $line['product'];
-                        $insert->execute([$ref, $first, $last, $phone, $district, $id, $p['name'], $line['variant'], $line['quantity'], $p['price'], $attribution['fbc'], $attribution['fbp'], $attribution['ip'], $attribution['user_agent'], $attribution['landing_url']]);
+                        $insert->execute([$ref, $first, $last, $phone, $district, $id, $p['name'], $line['variant'], $line['quantity'], $p['price'], $attribution['fbc'], $attribution['fbp'], $attribution['ip'], $attribution['user_agent'], $attribution['landing_url'], $attribution['origin'], $attribution['touches']]);
                     }
                     // Queue with the order transaction: one event per order, not per item.
                     try { if ($pushReady) push_queue_order($pdo, $ref); }
@@ -73,8 +73,10 @@ if ($post && !$errors) {
             if ($message === '') {
                 try { meta_capi_queue_order_event($pdo, $ref, 'lead'); } catch (Throwable) { error_log('L’Horloger: signal Meta Lead différé.'); }
                 $_SESSION['receipts'] = array_slice($_SESSION['receipts'] ?? [], -4, null, true);
-                $_SESSION['receipts'][$ref] = ['time' => time(), 'phone' => $phone, 'district' => $district, 'fresh' => true, 'basket' => isset($_GET['basket'])];
-                redirect('/order-success.php?ref=' . rawurlencode($ref));
+                $_SESSION['receipts'][$ref] = ['origin' => $attribution['origin'], 'time' => time(), 'phone' => $phone, 'district' => $district, 'fresh' => true, 'basket' => isset($_GET['basket'])];
+                $_SESSION['receipt_seq'] = ($_SESSION['receipt_seq'] ?? 0) + 1;
+                $_SESSION['receipts'][$ref]['slot'] = $_SESSION['receipt_seq'];
+                redirect('/order-success.php?n=' . $_SESSION['receipt_seq']);
             }
         } catch (Throwable $exception) {
             $message = 'Envoi interrompu. Réessayez : nous vérifierons si votre commande est déjà enregistrée.';

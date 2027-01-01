@@ -36,7 +36,8 @@ const render = (url) => execFileSync('php', ['-n','-d','extension_dir='+ext,'-d'
    cta:document.querySelector('.buy-primary')?.getBoundingClientRect().bottom
  }));
  console.log(slug,width,metrics.images.length,metrics.images.reduce((a,x)=>a+x[1],0),'CTA',metrics.cta, 'overflow',metrics.overflow, errors);
- assert.deepEqual(metrics.pixel,[['init','1719750622625367'],['track','PageView'],['track','ViewContent']]);
+ assert.equal(metrics.pixel,undefined,'no production pixel on shop.test');
+ assert.ok(!render(new URL(page.url())).includes('facebook.com/tr?'),'no fallback tracking on shop.test');
  assert.equal(metrics.overflow,0);
  assert.deepEqual(errors,[]);
  assert.ok(metrics.cta <= (width===320?640:844));
@@ -64,7 +65,7 @@ const render = (url) => execFileSync('php', ['-n','-d','extension_dir='+ext,'-d'
      check(document.documentElement.scrollWidth<=innerWidth,'overflow after change');
      check(new URL(location).searchParams.get('fbclid')==='offline','fbclid');
    }
-   check(fbq.queue.length===3,'duplicate pixel');
+   check(!window.fbq,'pixel unexpectedly enabled');
  });
  const variant=await page.locator('input[name=variant]:checked').inputValue();
  await page.locator('.buy-primary').click();

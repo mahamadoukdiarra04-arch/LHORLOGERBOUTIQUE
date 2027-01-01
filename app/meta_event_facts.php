@@ -50,7 +50,7 @@ function meta_capi_event_facts(PDO $pdo, string $ref, string $key): ?array {
             WHERE o.order_ref = ? AND e.event_type = 'Confirmée'
             UNION ALL SELECT e.created_at FROM admin_events e JOIN orders o ON o.id = e.order_id
             WHERE o.order_ref = ? AND e.event_type = 'commande'
-            AND (e.message LIKE 'Confirmée par %' OR e.message LIKE '%mise à jour : Confirmée')
+            AND (e.message LIKE 'Confirmée par %' OR e.message LIKE '%mise à jour : Confirmée' OR e.message LIKE '%mise à jour : Confirmée · saisie rapide')
         ) d");
         $query->execute([$ref, $ref]); $date = $query->fetchColumn();
         return $date ? ['occurred_at' => $date, 'value_fcfa' => null] : null;
@@ -85,25 +85,25 @@ function meta_capi_purchase_audit(PDO $pdo): array {
         $facts = meta_capi_event_facts($pdo, $ref, 'purchase');
         if (!$facts || !meta_capi_is_recent($facts['occurred_at'])) continue;
         $existing->execute([$ref]);
-        $result[] = ['order_ref' => $ref, 'status' => $existing->fetchColumn() ?: 'missing'] + $facts;
+        $status = $existing->fetchColumn() ?: 'missing';
+        if ($status !== 'sent' && !meta_order_allowed($pdo, $ref)) $status = 'review';
+        $result[] = ['order_ref' => $ref, 'status' => $status] + $facts;
     }
     return $result;
 }
 
 function meta_capi_repair_unsent_dates(PDO $pdo): int {
-    $rows = $pdo->query("SELECT * FROM meta_capi_events WHERE status <> 'sent' ORDER BY id")->fetchAll();
+    // Never reclassify an unknown origin or reset a retry counter during recovery.
+    $rows = $pdo->query("SELECT * FROM meta_capi_events WHERE origin='production' AND attempts=0 AND status IN ('pending','unverified')")->fetchAll();
     $updated = 0;
     foreach ($rows as $row) {
+        if (!meta_order_allowed($pdo, $row['order_ref'])) continue;
         $facts = meta_capi_event_facts($pdo, $row['order_ref'], $row['event_key']);
-        $status = !$facts ? 'unverified' : (meta_capi_is_recent($facts['occurred_at']) ? 'pending' : 'expired');
-        $date = $facts['occurred_at'] ?? $row['occurred_at'];
-        $value = $facts['value_fcfa'] ?? $row['value_fcfa'];
-        if ($date !== $row['occurred_at'] || $status !== $row['status'] || $value !== $row['value_fcfa']) {
-            $pdo->prepare("UPDATE meta_capi_events SET occurred_at = ?, value_fcfa = ?, status = ?, last_error = ? WHERE id = ? AND status <> 'sent'")
-                ->execute([$date, $value, $status, $status === 'expired' ? 'Date réelle hors délai de 7 jours.' : ($status === 'unverified' ? 'Date métier ou encaissement non vérifiable.' : null), $row['id']]);
-            log_event('meta_date', 'Signal ' . $row['event_id'] . ' : ' . $row['occurred_at'] . ' → ' . $date . ' · ' . $status);
-            $updated++;
-        }
+        if (!$facts || !meta_capi_is_recent($facts['occurred_at'])) continue;
+        $q = $pdo->prepare("UPDATE meta_capi_events SET occurred_at=?, value_fcfa=?, status='pending', last_error=NULL
+            WHERE id=? AND attempts=0 AND origin='production' AND status IN ('pending','unverified')");
+        $q->execute([$facts['occurred_at'], $facts['value_fcfa'] ?? $row['value_fcfa'], $row['id']]);
+        $updated += $q->rowCount();
     }
     return $updated;
 }

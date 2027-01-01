@@ -22,10 +22,12 @@ return [
     // Meta Conversions API. Create the access token in Events Manager and add
     // it only to the private config.php file on Hostinger, never to Git.
     'meta_capi' => [
+        // Leave non-production installations isolated. Only production may send.
+        'environment' => 'test',
         'pixel_id' => '1719750622625367',
         'access_token' => 'PASTE_META_CONVERSIONS_API_ACCESS_TOKEN_HERE',
         'api_version' => 'v25.0',
-        // Set temporarily from Events Manager > Test events, then empty it.
+        // A non-empty test code suppresses all live tracking.
         'test_event_code' => '',
     ],
     // Optional absolute private directory for accounting evidence. If omitted,

@@ -5,9 +5,21 @@ require_once APP_ROOT . '/catalog.php';
 header('Cache-Control: private, no-store');
 header('Referrer-Policy: no-referrer');
 header('X-Robots-Tag: noindex');
-$reference = (string) ($_GET['ref'] ?? '');
+$reference = is_string($_GET['ref'] ?? null) ? $_GET['ref'] : '';
+foreach ($_SESSION['receipts'] ?? [] as $key => $saved) {
+    if (isset($saved['slot']) && (string)$saved['slot'] === ($_GET['n'] ?? null)) {
+        $reference = $key;
+        break;
+    }
+}
 $receipt = $_SESSION['receipts'][$reference] ?? null;
 if (!$receipt || $receipt['time'] < time() - 86400) redirect('/catalog.php');
+if (!isset($receipt['slot'])) {
+    $_SESSION['receipt_seq'] = ($_SESSION['receipt_seq'] ?? 0) + 1;
+    $receipt['slot'] = $_SESSION['receipts'][$reference]['slot'] = $_SESSION['receipt_seq'];
+}
+$receiptPath = '/order-success.php?n=' . $receipt['slot'];
+if (($_SERVER['QUERY_STRING'] ?? '') !== 'n=' . $receipt['slot']) redirect($receiptPath);
 $isFreshOrder = $receipt['fresh'];
 $_SESSION['receipts'][$reference]['fresh'] = false;
 $lines = [];
@@ -31,7 +43,7 @@ try {
                 ]);
                 flash('contact_saved', 'Vos coordonnées ont été mises à jour.');
             }
-            redirect('/order-success.php?ref=' . rawurlencode($reference));
+            redirect($receiptPath);
         }
     }
 } catch (Throwable) {
@@ -73,6 +85,8 @@ require APP_ROOT . '/templates/store-header.php';
 </main>
 <?php if ($isFreshOrder && $lines): ?>
 <?php if (!empty($receipt['basket'])): ?><script>document.addEventListener('DOMContentLoaded',()=>LHorlogerCart.write([]));</script><?php endif; ?>
+<?php if ($metaEnabled): ?>
 <script>if(typeof fbq==='function')fbq('track','Lead',{currency:'XOF',value:<?= $leadValue ?>,content_type:'product'},{eventID:<?= json_encode(meta_capi_event_id($reference, 'lead')) ?>});</script>
+<?php endif; ?>
 <?php endif; ?>
 <?php require APP_ROOT . '/templates/store-footer.php'; ?>

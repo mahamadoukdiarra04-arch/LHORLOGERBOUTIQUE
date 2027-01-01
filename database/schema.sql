@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   delivered_at DATETIME NULL,
+  meta_origin VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  meta_touches TEXT NULL,
   meta_fbc VARCHAR(255) NULL,
   meta_fbp VARCHAR(255) NULL,
   meta_client_ip VARCHAR(45) NULL,
@@ -156,6 +158,9 @@ CREATE TABLE IF NOT EXISTS meta_capi_events (
   last_error VARCHAR(1000) NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  origin VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  retry_at DATETIME NULL,
+  failure_kind VARCHAR(20) NULL,
   UNIQUE KEY uq_meta_capi_order_event (order_ref, event_key),
   INDEX idx_meta_capi_status_created (status, created_at),
   INDEX idx_meta_capi_order_ref (order_ref)

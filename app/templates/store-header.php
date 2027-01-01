@@ -1,4 +1,8 @@
-<?php $pageTitle = $pageTitle ?? 'L’Horloger'; meta_capi_capture_landing_context(); ?>
+<?php
+$pageTitle = $pageTitle ?? 'L’Horloger';
+meta_capi_capture_landing_context();
+$metaEnabled = empty($disableMeasurement) && meta_origin() === 'production' && (!isset($receipt) || ($receipt['origin'] ?? '') === 'production');
+?>
 <!doctype html>
 <html lang="fr">
 <head>
@@ -27,7 +31,7 @@
   <link rel="stylesheet" href="<?= e(url('/assets/css/brand.css')) ?>">
   <link rel="stylesheet" href="<?= e(url('/assets/css/store-responsive.css')) ?>?v=checkout-v3">
   <?php endif; ?>
-  <?php if (PHP_SAPI !== 'cli-server'): ?>
+  <?php if ($metaEnabled): ?>
   <!-- Meta Pixel Code -->
   <script>
     !function(f,b,e,v,n,t,s)
@@ -45,7 +49,7 @@
   <?php endif; ?>
 </head>
 <body>
-  <?php if (PHP_SAPI !== 'cli-server'): ?><noscript>
+  <?php if ($metaEnabled): ?><noscript>
     <img height="1" width="1" style="display:none"
       src="https://www.facebook.com/tr?id=1719750622625367&ev=PageView&noscript=1"
       alt="">

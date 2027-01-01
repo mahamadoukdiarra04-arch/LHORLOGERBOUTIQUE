@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . '/meta_event_facts.php';
+require_once __DIR__ . '/meta_policy.php';
 
 /**
  * Meta Conversions API is intentionally kept behind an outbox.  A temporary
@@ -20,7 +21,9 @@ function meta_capi_config(): array {
 
 function meta_capi_is_configured(): bool {
     $settings = meta_capi_config();
-    return $settings['pixel_id'] !== ''
+    return meta_environment() === 'production'
+        && $settings['pixel_id'] === META_SHOP_PIXEL
+        && preg_match('/^v[0-9]{1,3}\\.[0-9]+$/D', $settings['api_version'])
         && $settings['access_token'] !== ''
         && !str_contains($settings['access_token'], 'PASTE_');
 }
@@ -63,6 +66,8 @@ function ensure_meta_capi_schema(PDO $pdo): void {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     );
     $columns = [
+        'meta_origin' => "VARCHAR(16) NOT NULL DEFAULT 'unknown'",
+        'meta_touches' => 'TEXT NULL',
         'meta_fbc' => 'VARCHAR(255) NULL AFTER delivered_at',
         'meta_fbp' => 'VARCHAR(255) NULL AFTER meta_fbc',
         'meta_client_ip' => 'VARCHAR(45) NULL AFTER meta_fbp',
@@ -73,6 +78,14 @@ function ensure_meta_capi_schema(PDO $pdo): void {
         if (!meta_capi_column_exists($pdo, 'orders', $column)) {
             $pdo->exec('ALTER TABLE orders ADD COLUMN `' . $column . '` ' . $definition);
         }
+    }
+    foreach (['origin' => "VARCHAR(16) NOT NULL DEFAULT 'unknown'", 'retry_at' => 'DATETIME NULL', 'failure_kind' => 'VARCHAR(20) NULL'] as $name => $type) {
+        if (!meta_capi_column_exists($pdo, 'meta_capi_events', $name)) {
+            $pdo->exec("ALTER TABLE meta_capi_events ADD COLUMN `$name` $type");
+        }
+    }
+    if ($pdo->query("SELECT 1 FROM meta_capi_events WHERE origin <> 'production' AND status IN ('pending','failed','unverified') LIMIT 1")->fetchColumn()) {
+        $pdo->exec("UPDATE meta_capi_events SET status='review',last_error='Provenance non vérifiée.' WHERE origin <> 'production' AND status IN ('pending','failed','unverified')");
     }
     $ready = true;
 }
@@ -88,21 +101,6 @@ function meta_capi_event_name(string $eventKey): string {
         'purchase' => 'Purchase',
         default => throw new InvalidArgumentException('Évènement Meta invalide.'),
     };
-}
-
-function meta_capi_cookie(string $name): string {
-    return substr(trim((string) ($_COOKIE[$name] ?? '')), 0, 255);
-}
-
-function meta_capi_capture_landing_context(): void {
-    $fbc = meta_capi_cookie('_fbc');
-    $fbp = meta_capi_cookie('_fbp');
-    $uri = (string) ($_SERVER['REQUEST_URI'] ?? '/');
-    $host = preg_replace('/[^A-Za-z0-9.:-]/', '', (string) ($_SERVER['HTTP_HOST'] ?? ''));
-    $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https')) ? 'https' : 'http';
-    if ($host !== '' && $uri !== '') $_SESSION['meta_landing_url'] ??= substr($scheme . '://' . $host . $uri, 0, 2048);
-    if ($fbc !== '') $_SESSION['meta_fbc'] = $fbc;
-    if ($fbp !== '') $_SESSION['meta_fbp'] = $fbp;
 }
 
 /**
@@ -123,32 +121,18 @@ function meta_capi_client_ip(): ?string {
     return null;
 }
 
-function meta_capi_order_attribution(array $input): array {
-    meta_capi_capture_landing_context();
-    $fbc = substr(trim((string) ($input['meta_fbc'] ?? $_SESSION['meta_fbc'] ?? meta_capi_cookie('_fbc'))), 0, 255);
-    $fbp = substr(trim((string) ($input['meta_fbp'] ?? $_SESSION['meta_fbp'] ?? meta_capi_cookie('_fbp'))), 0, 255);
-    $landing = substr(trim((string) ($_SESSION['meta_landing_url'] ?? $input['meta_landing_url'] ?? '')), 0, 2048);
-    return [
-        'fbc' => $fbc !== '' ? $fbc : null,
-        'fbp' => $fbp !== '' ? $fbp : null,
-        'ip' => meta_capi_client_ip(),
-        'user_agent' => substr(trim((string) ($_SERVER['HTTP_USER_AGENT'] ?? '')), 0, 500) ?: null,
-        'landing_url' => $landing !== '' ? $landing : null,
-    ];
-}
-
 function meta_capi_queue_order_event(PDO $pdo, string $orderRef, string $eventKey, ?int $valueFcfa = null, bool $dispatch = true): void {
     ensure_meta_capi_schema($pdo);
+    if (!meta_order_allowed($pdo, $orderRef)) throw new RuntimeException('Origine non autorisée.');
     $eventName = meta_capi_event_name($eventKey);
     $facts = meta_capi_event_facts($pdo, $orderRef, $eventKey);
     if (!$facts) throw new RuntimeException('Date métier ou encaissement non vérifiable. Aucun évènement créé.');
     if (!meta_capi_is_recent($facts['occurred_at'])) throw new RuntimeException('Date réelle hors délai de 7 jours.');
     $valueFcfa = $facts['value_fcfa'] ?? $valueFcfa;
     $statement = $pdo->prepare(
-        'INSERT INTO meta_capi_events (order_ref, event_key, event_name, event_id, value_fcfa, occurred_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE occurred_at = IF(status = "sent", occurred_at, VALUES(occurred_at)),
-         value_fcfa = IF(status = "sent", value_fcfa, COALESCE(VALUES(value_fcfa), value_fcfa))'
+        'INSERT INTO meta_capi_events (order_ref, event_key, event_name, event_id, value_fcfa, occurred_at, origin)
+         VALUES (?, ?, ?, ?, ?, ?, "production")
+         ON DUPLICATE KEY UPDATE order_ref=VALUES(order_ref)'
     );
     $statement->execute([$orderRef, $eventKey, $eventName, meta_capi_event_id($orderRef, $eventKey), $valueFcfa, $facts['occurred_at']]);
     if ($dispatch && meta_capi_is_configured()) meta_capi_dispatch_pending($pdo, 4);
@@ -202,7 +186,7 @@ function meta_capi_payload_for_event(PDO $pdo, array $event): array {
         'event_time' => meta_capi_timestamp((string) $event['occurred_at']),
         'event_id' => (string) $event['event_id'],
         'action_source' => 'website',
-        'event_source_url' => $first['meta_landing_url'] ?: url('/'),
+        'event_source_url' => $first['meta_landing_url'] ?: 'https://lhorloger.shop/',
         'user_data' => $userData,
         'custom_data' => [
             'currency' => 'XOF', 'value' => $value, 'content_type' => 'product',
@@ -212,47 +196,98 @@ function meta_capi_payload_for_event(PDO $pdo, array $event): array {
     ];
 }
 
+function meta_mask_ref(string $ref): string {
+    return '•••' . substr($ref, -4);
+}
+
+function meta_response_kind(int $http, ?array $body): string {
+    if ($http >= 200 && $http < 300 && empty($body['error']) && (int)($body['events_received'] ?? 0) === 1) return 'accepted';
+    if ($http === 0 || $http === 408 || ($http >= 200 && $http < 300)) return 'ambiguous';
+    if ($http === 429 || $http >= 500 || !empty($body['error']['is_transient'])) return 'temporary';
+    return 'permanent';
+}
+
+function meta_post_event(array $event): array {
+    if (!meta_capi_is_configured()) throw new RuntimeException('Destination indisponible.');
+    $settings = meta_capi_config();
+    $body = json_encode(['data' => [$event]], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+    $curl = curl_init('https://graph.facebook.com/' . $settings['api_version'] . '/' . META_SHOP_PIXEL . '/events');
+    curl_setopt_array($curl, [
+        CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Authorization: Bearer ' . $settings['access_token']],
+        CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 3, CURLOPT_TIMEOUT => 6,
+    ]);
+    $response = curl_exec($curl);
+    $http = (int)curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    curl_close($curl);
+    $decoded = is_string($response) ? json_decode($response, true) : null;
+    return [$http, meta_response_kind($http, is_array($decoded) ? $decoded : null)];
+}
+
+const META_RETRY_DELAYS = [300, 1800, 7200, 21600, 43200];
+
 function meta_capi_dispatch_pending(PDO $pdo, int $limit = 20, ?string $onlyEventKey = null): int {
     ensure_meta_capi_schema($pdo);
-    if (!meta_capi_is_configured()) return 0;
+    if (!meta_capi_is_configured() || $pdo->inTransaction()) return 0;
     if (!(int) $pdo->query("SELECT GET_LOCK('lhorloger_meta_dispatch', 0)")->fetchColumn()) return 0;
     try {
-    $settings = meta_capi_config();
-    $limit = max(1, min(50, $limit));
-    $filter = $onlyEventKey === null ? '' : ' AND event_key = ' . $pdo->quote($onlyEventKey);
-    $events = $pdo->query("SELECT * FROM meta_capi_events WHERE status IN ('pending', 'failed')" . $filter . " ORDER BY id ASC LIMIT " . $limit)->fetchAll();
-    $delivered = 0;
-    foreach ($events as $event) {
-        $httpStatus = null; $error = null; $successful = false;
-        try {
-            $facts = meta_capi_event_facts($pdo, $event['order_ref'], $event['event_key']);
-            if (!$facts || !meta_capi_is_recent($facts['occurred_at'])) {
-                $pdo->prepare('UPDATE meta_capi_events SET status = ?, last_error = ? WHERE id = ?')->execute([
-                    $facts ? 'expired' : 'unverified', $facts ? 'Date réelle hors délai de 7 jours.' : 'Date métier ou encaissement non vérifiable.', $event['id']]);
+        $limit = max(1, min(50, $limit));
+        $filter = $onlyEventKey === null ? '' : ' AND event_key = ' . $pdo->quote($onlyEventKey);
+        $events = $pdo->query("SELECT * FROM meta_capi_events WHERE status IN ('pending', 'failed')
+            AND origin='production' AND (retry_at IS NULL OR retry_at <= UTC_TIMESTAMP())" . $filter .
+            " ORDER BY id ASC LIMIT " . $limit)->fetchAll();
+        $delivered = 0;
+        $hold = $pdo->prepare("UPDATE meta_capi_events SET status=?, last_error=?, retry_at=NULL WHERE id=? AND status IN ('pending','failed')");
+        foreach ($events as $event) {
+            $id = $event['id'];
+            $attempt = (int)$event['attempts'];
+            if (!meta_order_allowed($pdo, $event['order_ref'])) {
+                $hold->execute(['review', 'Origine non autorisée.', $id]);
                 continue;
             }
-            $event['occurred_at'] = $facts['occurred_at'];
-            $event['value_fcfa'] = $facts['value_fcfa'] ?? $event['value_fcfa'];
-            $pdo->prepare('UPDATE meta_capi_events SET occurred_at = ?, value_fcfa = ? WHERE id = ? AND status <> "sent"')->execute([$event['occurred_at'], $event['value_fcfa'], $event['id']]);
-            if (!function_exists('curl_init')) throw new RuntimeException('cURL n’est pas disponible sur le serveur.');
-            $payload = ['data' => [meta_capi_payload_for_event($pdo, $event)]];
-            if ($settings['test_event_code'] !== '') $payload['test_event_code'] = $settings['test_event_code'];
-            $curl = curl_init('https://graph.facebook.com/' . rawurlencode($settings['api_version']) . '/' . rawurlencode($settings['pixel_id']) . '/events?access_token=' . rawurlencode($settings['access_token']));
-            curl_setopt_array($curl, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_SLASHES), CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 3, CURLOPT_TIMEOUT => 6]);
-            $response = curl_exec($curl);
-            $httpStatus = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
-            if ($response === false) $error = curl_error($curl) ?: 'Échec de connexion à Meta.';
-            curl_close($curl);
-            $decoded = is_string($response) ? json_decode($response, true) : null;
-            if ($httpStatus >= 200 && $httpStatus < 300 && is_array($decoded) && (int) ($decoded['events_received'] ?? 0) > 0) $successful = true;
-            elseif ($error === null) $error = substr((string) (($decoded['error']['message'] ?? '') ?: 'Réponse Meta non acceptée.'), 0, 1000);
-        } catch (Throwable $exception) {
-            $error = substr($exception->getMessage(), 0, 1000);
+            try {
+                $facts = meta_capi_event_facts($pdo, $event['order_ref'], $event['event_key']);
+                if (!$facts || $facts['occurred_at'] !== $event['occurred_at']
+                    || ($event['event_key'] === 'purchase' && (int)$event['value_fcfa'] !== $facts['value_fcfa'])) {
+                    $hold->execute(['unverified', 'Fait métier absent ou modifié.', $id]);
+                    continue;
+                }
+                if (!meta_capi_is_recent($event['occurred_at'])) {
+                    $hold->execute(['expired', 'Date hors délai.', $id]);
+                    continue;
+                }
+                $payload = meta_capi_payload_for_event($pdo, $event);
+            } catch (Throwable) {
+                $hold->execute(['review', 'Vérification nécessaire.', $id]);
+                continue;
+            }
+            if ($attempt > count(META_RETRY_DELAYS)) {
+                $hold->execute(['blocked', 'Limite atteinte.', $id]);
+                continue;
+            }
+            // Reserve the attempt before I/O. A lost response cannot create a hot retry loop.
+            $retry = isset(META_RETRY_DELAYS[$attempt]) ? gmdate('Y-m-d H:i:s', time()+META_RETRY_DELAYS[$attempt]) : null;
+            $reserve = $pdo->prepare("UPDATE meta_capi_events SET attempts=attempts+1,last_attempt_at=UTC_TIMESTAMP(),
+                status=?,retry_at=?,failure_kind='ambiguous',last_error='Réponse non confirmée.'
+                WHERE id=? AND origin='production' AND status IN ('pending','failed') AND attempts=?");
+            $reserve->execute([$retry ? 'failed' : 'blocked', $retry, $id, $attempt]);
+            if (!$reserve->rowCount()) continue;
+            try {
+                [$http, $kind] = meta_post_event($payload);
+            } catch (Throwable) {
+                [$http, $kind] = [0, 'ambiguous'];
+            }
+            $ok = $kind === 'accepted';
+            $state = $ok ? 'sent' : (($kind === 'permanent' || !$retry) ? 'blocked' : 'failed');
+            $message = match ($kind) {
+                'accepted' => null, 'permanent' => 'Rejet définitif.',
+                'temporary' => 'Indisponibilité temporaire.', default => 'Réponse non confirmée.',
+            };
+            $update = $pdo->prepare("UPDATE meta_capi_events SET status=?, delivered_at=?, last_http_status=?, last_error=?, failure_kind=?, retry_at=? WHERE id=? AND origin='production'");
+            $update->execute([$state, $ok ? gmdate('Y-m-d H:i:s') : null, $http ?: null, $message,
+                $ok ? null : $kind, $state === 'failed' ? $retry : null, $id]);
+            if ($ok) $delivered++;
         }
-        $update = $pdo->prepare('UPDATE meta_capi_events SET status = ?, attempts = attempts + 1, last_attempt_at = NOW(), delivered_at = ?, last_http_status = ?, last_error = ? WHERE id = ?');
-        $update->execute([$successful ? 'sent' : 'failed', $successful ? date('Y-m-d H:i:s') : null, $httpStatus ?: null, $successful ? null : $error, (int) $event['id']]);
-        if ($successful) $delivered++;
-    }
-    return $delivered;
+        return $delivered;
     } finally { $pdo->query("SELECT RELEASE_LOCK('lhorloger_meta_dispatch')"); }
 }
